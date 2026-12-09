@@ -26,6 +26,8 @@ final class VideoCardView: NSView {
     var onOpenNative: (() -> Void)?
     var onToggleFavorite: (() -> Void)?
     var onEditTags: (() -> Void)?
+    var onProbeVideo: (() -> Void)?
+    var onProbeFolder: (() -> Void)?
     var onRevealInFinder: (() -> Void)?
 
     private var isHovered = false
@@ -102,6 +104,11 @@ final class VideoCardView: NSView {
             video.formatBadge,
             bg: NSColor.black.withAlphaComponent(0.72)
         ))
+        if video.hasSubtitles {
+            let ccBadge = makeBadge("CC", bg: palette.accent.withAlphaComponent(0.92))
+            ccBadge.toolTip = "Subtítulos disponibles (\(video.subtitlePaths.count))"
+            badgeStack.addArrangedSubview(ccBadge)
+        }
         thumbContainer.addSubview(badgeStack)
 
         // Top-right favorite button
@@ -294,15 +301,19 @@ final class VideoCardView: NSView {
         return box
     }
 
-    private func loadImage(at path: String) -> NSImage? {
+    static func cachedImage(at path: String) -> NSImage? {
         let key = path as NSString
-        if let cached = Self.imageCache.object(forKey: key) {
+        if let cached = imageCache.object(forKey: key) {
             return cached
         }
         guard FileManager.default.fileExists(atPath: path),
               let img = NSImage(contentsOfFile: path) else { return nil }
-        Self.imageCache.setObject(img, forKey: key)
+        imageCache.setObject(img, forKey: key)
         return img
+    }
+
+    private func loadImage(at path: String) -> NSImage? {
+        Self.cachedImage(at: path)
     }
 
     private func loadActiveThumbnail() {
@@ -419,6 +430,16 @@ final class VideoCardView: NSView {
 
         menu.addItem(.separator())
 
+        let probeVideoItem = NSMenuItem(title: "Calcular miniatura y metadatos", action: #selector(menuProbeVideo), keyEquivalent: "")
+        probeVideoItem.target = self
+        menu.addItem(probeVideoItem)
+
+        let probeFolderItem = NSMenuItem(title: "Calcular miniaturas de esta carpeta", action: #selector(menuProbeFolder), keyEquivalent: "")
+        probeFolderItem.target = self
+        menu.addItem(probeFolderItem)
+
+        menu.addItem(.separator())
+
         let revealItem = NSMenuItem(title: "Mostrar en Finder", action: #selector(menuReveal), keyEquivalent: "")
         revealItem.target = self
         menu.addItem(revealItem)
@@ -427,6 +448,8 @@ final class VideoCardView: NSView {
 
     @objc private func favTapped() { onToggleFavorite?() }
     @objc private func menuPlay() { onOpen?() }
+    @objc private func menuProbeVideo() { onProbeVideo?() }
+    @objc private func menuProbeFolder() { onProbeFolder?() }
     @objc private func menuOpenNative() { onOpenNative?() }
     @objc private func menuTags() { onEditTags?() }
     @objc private func menuReveal() { onRevealInFinder?() }

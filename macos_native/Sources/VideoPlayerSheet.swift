@@ -30,7 +30,10 @@ final class VideoPlayerWindowController: NSWindowController, NSWindowDelegate {
     private let autoCloseBtn = NSButton()
     private let autoNextBtn = NSButton()
     private let queueToggleBtn = NSButton()
+    private let subtitlesBtn = NSButton()
     private let captureStatusLbl = NSTextField(labelWithString: "")
+    private let subtitleOverlayBox = NSView()
+    private let subtitleOverlayLbl = NSTextField(wrappingLabelWithString: "")
 
     private let queuePane = NSView()
     private let queueScroll = NSScrollView()
@@ -43,6 +46,10 @@ final class VideoPlayerWindowController: NSWindowController, NSWindowDelegate {
     private var isPlaying = false
     private var autoAdvanceEnabled = true
     private var showQueuePanel: Bool
+    private var availableSubtitlePaths: [String] = []
+    private var activeSubtitleIndex: Int = 0
+    private var subtitleCues: [SubtitleCue] = []
+    private var subtitlesEnabled: Bool = true
 
     private let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -191,6 +198,32 @@ final class VideoPlayerWindowController: NSWindowController, NSWindowDelegate {
         playerLayerView.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(playerLayerView)
 
+        // Subtitle Overlay
+        subtitleOverlayBox.wantsLayer = true
+        subtitleOverlayBox.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.76).cgColor
+        subtitleOverlayBox.layer?.cornerRadius = 8
+        subtitleOverlayBox.isHidden = true
+        subtitleOverlayBox.translatesAutoresizingMaskIntoConstraints = false
+
+        subtitleOverlayLbl.font = .systemFont(ofSize: 16, weight: .semibold)
+        subtitleOverlayLbl.textColor = .white
+        subtitleOverlayLbl.alignment = .center
+        subtitleOverlayLbl.maximumNumberOfLines = 4
+        subtitleOverlayLbl.translatesAutoresizingMaskIntoConstraints = false
+        subtitleOverlayBox.addSubview(subtitleOverlayLbl)
+        playerLayerView.addSubview(subtitleOverlayBox)
+
+        NSLayoutConstraint.activate([
+            subtitleOverlayLbl.topAnchor.constraint(equalTo: subtitleOverlayBox.topAnchor, constant: 7),
+            subtitleOverlayLbl.bottomAnchor.constraint(equalTo: subtitleOverlayBox.bottomAnchor, constant: -7),
+            subtitleOverlayLbl.leadingAnchor.constraint(equalTo: subtitleOverlayBox.leadingAnchor, constant: 14),
+            subtitleOverlayLbl.trailingAnchor.constraint(equalTo: subtitleOverlayBox.trailingAnchor, constant: -14),
+
+            subtitleOverlayBox.centerXAnchor.constraint(equalTo: playerLayerView.centerXAnchor),
+            subtitleOverlayBox.bottomAnchor.constraint(equalTo: playerLayerView.bottomAnchor, constant: -22),
+            subtitleOverlayBox.widthAnchor.constraint(lessThanOrEqualTo: playerLayerView.widthAnchor, constant: -64)
+        ])
+
         // Right Collapsible Playlist Queue Panel
         queuePane.wantsLayer = true
         queuePane.layer?.backgroundColor = NSColor(hex: 0x13161C).cgColor
@@ -318,6 +351,14 @@ final class VideoPlayerWindowController: NSWindowController, NSWindowDelegate {
         captureStatusLbl.textColor = ThemePalette.light.accent
         captureStatusLbl.translatesAutoresizingMaskIntoConstraints = false
 
+        subtitlesBtn.isBordered = false
+        subtitlesBtn.wantsLayer = true
+        subtitlesBtn.layer?.cornerRadius = 6
+        subtitlesBtn.target = self
+        subtitlesBtn.action = #selector(toggleSubtitles)
+        subtitlesBtn.isHidden = true
+        subtitlesBtn.translatesAutoresizingMaskIntoConstraints = false
+
         bottomBar.addSubview(currentTimeLbl)
         bottomBar.addSubview(slider)
         bottomBar.addSubview(totalTimeLbl)
@@ -329,6 +370,7 @@ final class VideoPlayerWindowController: NSWindowController, NSWindowDelegate {
         bottomBar.addSubview(volIcon)
         bottomBar.addSubview(volumeSlider)
         bottomBar.addSubview(captureStatusLbl)
+        bottomBar.addSubview(subtitlesBtn)
         bottomBar.addSubview(speedBtn)
         bottomBar.addSubview(captureBtn)
 
@@ -450,8 +492,12 @@ final class VideoPlayerWindowController: NSWindowController, NSWindowDelegate {
             speedBtn.trailingAnchor.constraint(equalTo: captureBtn.leadingAnchor, constant: -10),
             speedBtn.widthAnchor.constraint(equalToConstant: 72),
 
+            subtitlesBtn.centerYAnchor.constraint(equalTo: prevBtn.centerYAnchor),
+            subtitlesBtn.trailingAnchor.constraint(equalTo: speedBtn.leadingAnchor, constant: -8),
+            subtitlesBtn.heightAnchor.constraint(equalToConstant: 26),
+
             captureStatusLbl.centerYAnchor.constraint(equalTo: prevBtn.centerYAnchor),
-            captureStatusLbl.trailingAnchor.constraint(equalTo: speedBtn.leadingAnchor, constant: -10)
+            captureStatusLbl.trailingAnchor.constraint(equalTo: subtitlesBtn.leadingAnchor, constant: -10)
         ])
 
         updateTopToggleButtons()
@@ -508,6 +554,73 @@ final class VideoPlayerWindowController: NSWindowController, NSWindowDelegate {
         updateFavIcon()
         updateTransportButtons()
         rebuildQueueList()
+        loadSubtitlesForCurrentVideo()
+    }
+
+    private func loadSubtitlesForCurrentVideo() {
+        let paths = currentVideo.subtitlePaths.isEmpty
+            ? SubtitleService.findSubtitles(forVideoPath: currentVideo.filePath)
+            : currentVideo.subtitlePaths
+        availableSubtitlePaths = paths
+        activeSubtitleIndex = 0
+        subtitleCues = paths.first.map { SubtitleService.parse(filePath: $0) } ?? []
+        subtitlesBtn.isHidden = paths.isEmpty
+        updateSubtitlesButton()
+        updateSubtitleOverlay(at: 0)
+    }
+
+    private func updateSubtitlesButton() {
+        guard !availableSubtitlePaths.isEmpty else {
+            subtitlesBtn.isHidden = true
+            return
+        }
+        subtitlesBtn.isHidden = false
+        let isOn = subtitlesEnabled && !subtitleCues.isEmpty
+        subtitlesBtn.layer?.backgroundColor = isOn
+            ? ThemePalette.light.accent.withAlphaComponent(0.24).cgColor
+            : NSColor.white.withAlphaComponent(0.08).cgColor
+        let activeName = (availableSubtitlePaths[activeSubtitleIndex] as NSString).lastPathComponent
+        let label = availableSubtitlePaths.count > 1 && isOn
+            ? "  CC (\(activeSubtitleIndex + 1)/\(availableSubtitlePaths.count))  "
+            : (isOn ? "  CC: ON  " : "  CC: OFF  ")
+        subtitlesBtn.toolTip = isOn
+            ? "Subtítulos activos: \(activeName) (clic para cambiar/ocultar)"
+            : "Subtítulos ocultos (clic para mostrar: \(activeName))"
+        subtitlesBtn.attributedTitle = NSAttributedString(
+            string: label,
+            attributes: [
+                .foregroundColor: isOn ? ThemePalette.light.accent : NSColor(hex: 0xD1D5DB),
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold)
+            ]
+        )
+    }
+
+    private func updateSubtitleOverlay(at seconds: Double) {
+        guard subtitlesEnabled,
+              let text = SubtitleService.activeCueText(in: subtitleCues, at: seconds),
+              !text.isEmpty else {
+            subtitleOverlayBox.isHidden = true
+            subtitleOverlayLbl.stringValue = ""
+            return
+        }
+        subtitleOverlayLbl.stringValue = text
+        subtitleOverlayBox.isHidden = false
+    }
+
+    @objc private func toggleSubtitles() {
+        guard !availableSubtitlePaths.isEmpty else { return }
+        if !subtitlesEnabled {
+            subtitlesEnabled = true
+            activeSubtitleIndex = 0
+            subtitleCues = SubtitleService.parse(filePath: availableSubtitlePaths[0])
+        } else if activeSubtitleIndex + 1 < availableSubtitlePaths.count {
+            activeSubtitleIndex += 1
+            subtitleCues = SubtitleService.parse(filePath: availableSubtitlePaths[activeSubtitleIndex])
+        } else {
+            subtitlesEnabled = false
+        }
+        updateSubtitlesButton()
+        updateSubtitleOverlay(at: CMTimeGetSeconds(player.currentTime()))
     }
 
     private func handleVideoFinished() {
@@ -567,12 +680,13 @@ final class VideoPlayerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func attachObservers() {
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        let interval = CMTime(seconds: 0.15, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             guard let self = self else { return }
             let cur = CMTimeGetSeconds(time)
             if cur.isFinite {
                 self.currentTimeLbl.stringValue = AppFormatters.formatDuration(Int64(cur * 1000))
+                self.updateSubtitleOverlay(at: cur)
             }
             if let item = self.player.currentItem {
                 let dur = CMTimeGetSeconds(item.duration)

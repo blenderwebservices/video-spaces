@@ -34,6 +34,15 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
     /// Only one player at a time: opening a new video closes (and stops) the previous one.
     private var currentPlayer: VideoPlayerWindowController?
 
+    private enum VirtualLayout {
+        case none
+        case grid(videos: [VideoItem], width: CGFloat, immersive: Bool, palette: ThemePalette, cols: Int, cardW: CGFloat, cardH: CGFloat, pad: CGFloat, gap: CGFloat)
+        case list(videos: [VideoItem], width: CGFloat, palette: ThemePalette)
+    }
+    private var virtualLayout: VirtualLayout = .none
+    private var mountedItemViews: [Int: NSView] = [:]
+    private var boundsObserver: NSObjectProtocol?
+
     init(store: LibraryStore) {
         self.store = store
         self.sidebar = SidebarView(store: store)
@@ -68,6 +77,12 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
             self.lastScrollKey = key
             self.render(resetScroll: changed)
         }
+        store.onScanProgress = { [weak self] in
+            self?.sidebar.refreshStatusOnly()
+        }
+        store.onProbeDecisionRequired = { [weak self] name, locId, estimate in
+            self?.showProbeDecisionAlert(locationName: name, locationId: locId, estimate: estimate)
+        }
         // Esc leaves checkbox selection mode.
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self,
@@ -88,6 +103,9 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
     deinit {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
+        }
+        if let obs = boundsObserver {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 
@@ -146,6 +164,14 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
         contentScroll.autohidesScrollers = true
         contentScroll.borderType = .noBorder
         contentScroll.documentView = contentHost
+        contentScroll.contentView.postsBoundsChangedNotifications = true
+        boundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: contentScroll.contentView,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateVisibleItems()
+        }
         contentScroll.translatesAutoresizingMaskIntoConstraints = false
         rightPane.addSubview(contentScroll)
 
@@ -443,32 +469,62 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
 
     private func rebuildBanner(palette p: ThemePalette) {
         bannerContainer.subviews.forEach { $0.removeFromSuperview() }
-        guard store.activeSection == .locations,
-              let loc = store.selectedLocation,
-              !loc.isConnected else {
-            bannerHeightConstraint.constant = 0
+        if store.activeSection == .locations,
+           let loc = store.selectedLocation,
+           !loc.isConnected {
+            showBannerBar(
+                text: "⚠︎ \"\(loc.name)\" está desconectada. Conecta la unidad para reproducir o re-escanear tus videos.",
+                buttonTitle: "Comprobar",
+                action: #selector(checkConnectivityTapped),
+                background: p.warning.withAlphaComponent(0.14),
+                palette: p
+            )
             return
         }
 
+        if store.activeSection != .settings && !store.scanProgress.isScanning {
+            let pendingCount = store.unprobedVideosInVisibleView().count
+            if pendingCount > 0 {
+                let est = store.mediaProbe.estimateProbe(count: pendingCount, hoverEnabled: store.settings.hoverScrubbingEnabled)
+                let text = "🎞 \(pendingCount) videos sin miniatura ni duración en esta vista (aprox. \(AppFormatters.formatBytes(est.estimatedBytes)) · \(AppFormatters.formatEta(est.estimatedSeconds)))."
+                showBannerBar(
+                    text: text,
+                    buttonTitle: "Generar para esta carpeta",
+                    action: #selector(probeCurrentFolderTapped),
+                    background: p.accentSoft.withAlphaComponent(p.isDark ? 0.45 : 0.7),
+                    palette: p
+                )
+                return
+            }
+        }
+
+        bannerHeightConstraint.constant = 0
+    }
+
+    private func showBannerBar(text: String, buttonTitle: String, action: Selector, background: NSColor, palette p: ThemePalette) {
         bannerHeightConstraint.constant = 40
         let bar = NSView()
         bar.wantsLayer = true
-        bar.layer?.backgroundColor = p.warning.withAlphaComponent(0.14).cgColor
+        bar.layer?.backgroundColor = background.cgColor
         bar.translatesAutoresizingMaskIntoConstraints = false
         bannerContainer.addSubview(bar)
 
-        let msg = NSTextField(labelWithString: "⚠︎ \"\(loc.name)\" está desconectada. Conecta la unidad para reproducir o re-escanear tus videos.")
+        let msg = NSTextField(labelWithString: text)
         msg.font = .systemFont(ofSize: 12.5)
         msg.textColor = p.textPrimary
+        msg.lineBreakMode = .byTruncatingTail
+        msg.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         msg.translatesAutoresizingMaskIntoConstraints = false
 
-        let checkBtn = NSButton(title: "Comprobar", target: self, action: #selector(checkConnectivityTapped))
-        checkBtn.bezelStyle = .rounded
-        checkBtn.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        checkBtn.translatesAutoresizingMaskIntoConstraints = false
+        let btn = NSButton(title: buttonTitle, target: self, action: action)
+        btn.bezelStyle = .rounded
+        btn.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.translatesAutoresizingMaskIntoConstraints = false
 
         bar.addSubview(msg)
-        bar.addSubview(checkBtn)
+        bar.addSubview(btn)
 
         NSLayoutConstraint.activate([
             bar.topAnchor.constraint(equalTo: bannerContainer.topAnchor),
@@ -477,9 +533,10 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
             bar.trailingAnchor.constraint(equalTo: bannerContainer.trailingAnchor),
 
             msg.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 18),
+            msg.trailingAnchor.constraint(lessThanOrEqualTo: btn.leadingAnchor, constant: -12),
             msg.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-            checkBtn.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -16),
-            checkBtn.centerYAnchor.constraint(equalTo: bar.centerYAnchor)
+            btn.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -16),
+            btn.centerYAnchor.constraint(equalTo: bar.centerYAnchor)
         ])
     }
 
@@ -631,6 +688,8 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
 
     private func renderContent(resetScroll: Bool) {
         let p = store.palette
+        mountedItemViews.removeAll()
+        virtualLayout = .none
         contentHost.subviews.forEach { $0.removeFromSuperview() }
 
         let availableWidth = max(540, contentScroll.bounds.width > 100 ? contentScroll.bounds.width : 1030)
@@ -664,6 +723,7 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
         if resetScroll {
             scrollToTop()
         }
+        updateVisibleItems()
     }
 
     private func scrollToTop() {
@@ -679,41 +739,25 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
         let cardW = floor((width - pad * 2 - gap * CGFloat(cols - 1)) / CGFloat(cols))
         let cardH = immersive ? floor(cardW * 9.0 / 16.0) : floor(cardW * 9.0 / 16.0 + 48)
 
-        for (index, video) in videos.enumerated() {
-            let row = index / cols
-            let col = index % cols
-            let x = pad + CGFloat(col) * (cardW + gap)
-            let y = pad + CGFloat(row) * (cardH + gap)
-
-            let card = VideoCardView(
-                video: video,
-                palette: p,
-                hoverScrubbingEnabled: store.settings.hoverScrubbingEnabled,
-                immersiveGallery: immersive,
-                selectionMode: store.selectionMode,
-                isSelected: store.selectedVideoIds.contains(video.id)
-            )
-            card.frame = NSRect(x: x, y: y, width: cardW, height: cardH)
-            card.onLongPress = { [weak self] in self?.store.enterSelectionMode(selecting: video.id) }
-            card.onToggleSelect = { [weak self] in self?.store.toggleSelection(video.id) }
-            card.onOpen = { [weak self] in self?.openVideo(at: index, in: videos) }
-            card.onOpenNative = { [weak self] in self?.openVideoNative(video) }
-            card.onToggleFavorite = { [weak self] in self?.store.toggleFavorite(video) }
-            card.onEditTags = { [weak self] in self?.showVideoTagsDialog(video) }
-            card.onRevealInFinder = { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: video.filePath)]) }
-            contentHost.addSubview(card)
-        }
-
         let totalRows = (videos.count + cols - 1) / cols
         let totalH = pad + CGFloat(totalRows) * (cardH + gap) + 84
         contentHost.frame = NSRect(x: 0, y: 0, width: width, height: max(contentScroll.bounds.height, totalH))
+        virtualLayout = .grid(
+            videos: videos,
+            width: width,
+            immersive: immersive,
+            palette: p,
+            cols: cols,
+            cardW: cardW,
+            cardH: cardH,
+            pad: pad,
+            gap: gap
+        )
     }
 
     private func buildDetailedList(videos: [VideoItem], width: CGFloat, palette p: ThemePalette) {
-        var y: CGFloat = 0
-
         // Header Row (flipped)
-        let header = FlippedRowBox(frame: NSRect(x: 0, y: y, width: width, height: 36))
+        let header = FlippedRowBox(frame: NSRect(x: 0, y: 0, width: width, height: 36))
         header.wantsLayer = true
         header.layer?.backgroundColor = p.surfaceMuted.cgColor
         let cols: [(String, CGFloat, CGFloat)] = [
@@ -751,99 +795,181 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
         headerCheck.toolTip = "Seleccionar / quitar todos (solo los marcados entran a la cola)"
         header.addSubview(headerCheck)
         contentHost.addSubview(header)
-        y += 36
 
-        for (index, video) in videos.enumerated() {
-            let isRowSelected = store.selectedVideoIds.contains(video.id)
-            let row = DetailedListRowView(
-                frame: NSRect(x: 0, y: y, width: width, height: 50),
-                hoverBg: p.surfaceMuted
-            )
-            if isRowSelected {
-                row.restingBg = p.accentSoft.withAlphaComponent(0.7)
-            }
-            row.onDoubleClick = { [weak self] in self?.openVideo(at: index, in: videos) }
+        let totalH = 36 + CGFloat(videos.count) * 50 + 84
+        contentHost.frame = NSRect(x: 0, y: 0, width: width, height: max(contentScroll.bounds.height, totalH))
+        virtualLayout = .list(videos: videos, width: width, palette: p)
+    }
 
-            let rowCheck = ActionButton(frame: NSRect(x: 18, y: 16, width: 20, height: 18)) { [weak self] in
-                self?.store.toggleSelection(video.id)
-            }
-            rowCheck.setButtonType(.switch)
-            rowCheck.title = ""
-            rowCheck.state = isRowSelected ? .on : .off
-            row.addSubview(rowCheck)
+    private func updateVisibleItems() {
+        let visibleRect: NSRect
+        if contentScroll.bounds.height > 0 {
+            visibleRect = contentScroll.documentVisibleRect
+        } else {
+            visibleRect = NSRect(x: 0, y: 0, width: max(540, lastRenderedWidth), height: 900)
+        }
+        let buffer: CGFloat = 350
+        let visMinY = max(0, visibleRect.minY - buffer)
+        let visMaxY = visibleRect.maxY + buffer
 
-            let thumb = NSImageView(frame: NSRect(x: 48, y: 8, width: 60, height: 34))
-            thumb.wantsLayer = true
-            thumb.layer?.cornerRadius = 5
-            thumb.layer?.masksToBounds = true
-            thumb.layer?.backgroundColor = p.sidebarBg.cgColor
-            thumb.imageScaling = .scaleProportionallyUpOrDown
-            if let tp = video.thumbnailPath, let img = NSImage(contentsOfFile: tp) {
-                thumb.image = img
-            } else {
-                thumb.image = NSImage(systemSymbolName: "film", accessibilityDescription: nil)
-                thumb.contentTintColor = p.textSecondary
-            }
-            row.addSubview(thumb)
+        switch virtualLayout {
+        case .none:
+            return
 
-            let nameLbl = NSTextField(labelWithString: video.fileName)
-            nameLbl.frame = NSRect(x: 118, y: 8, width: max(120, width - 650), height: 17)
-            nameLbl.font = .systemFont(ofSize: 13, weight: .medium)
-            nameLbl.textColor = p.textPrimary
-            nameLbl.lineBreakMode = .byTruncatingTail
-            row.addSubview(nameLbl)
+        case let .grid(videos, _, immersive, p, cols, cardW, cardH, pad, gap):
+            guard !videos.isEmpty else { return }
+            let rowStride = max(1, cardH + gap)
+            let firstRow = max(0, Int(floor((visMinY - pad) / rowStride)))
+            let lastRow = max(firstRow, Int(floor((visMaxY - pad) / rowStride)))
+            let startIdx = min(videos.count, firstRow * cols)
+            let endIdx = min(videos.count, (lastRow + 1) * cols)
+            let needed = startIdx..<endIdx
 
-            let badgeParts = [video.formatBadge, video.resolutionBadge].filter { !$0.isEmpty }.joined(separator: " • ")
-            let fmtLbl = NSTextField(labelWithString: badgeParts)
-            fmtLbl.frame = NSRect(x: 118, y: 27, width: 120, height: 14)
-            fmtLbl.font = .systemFont(ofSize: 10.5, weight: .semibold)
-            fmtLbl.textColor = p.accent
-            row.addSubview(fmtLbl)
-
-            let cellValues: [(String, CGFloat, CGFloat, NSColor, NSFont.Weight)] = [
-                (video.formattedSize, width - 520, 85, p.textSecondary, .regular),
-                (video.codec ?? "—", width - 430, 80, p.textSecondary, .regular),
-                (AppFormatters.resolutionDimensions(width: video.width, height: video.height), width - 345, 95, p.textSecondary, .regular),
-                (AppFormatters.formatShortDate(video.modifiedAtMs), width - 245, 105, p.textSecondary, .regular),
-                (video.formattedDuration, width - 135, 65, p.textPrimary, .semibold)
-            ]
-            for (text, x, w, color, weight) in cellValues {
-                let lbl = NSTextField(labelWithString: text)
-                lbl.frame = NSRect(x: x, y: 17, width: w, height: 16)
-                lbl.font = .systemFont(ofSize: 12.5, weight: weight)
-                lbl.textColor = color
-                lbl.lineBreakMode = .byTruncatingTail
-                row.addSubview(lbl)
+            for (idx, view) in mountedItemViews where !needed.contains(idx) {
+                view.removeFromSuperview()
+                mountedItemViews.removeValue(forKey: idx)
             }
 
-            // Quick Play & Favorite buttons
-            let playRowBtn = ActionButton(frame: NSRect(x: width - 66, y: 13, width: 24, height: 24)) { [weak self] in
-                self?.openVideo(at: index, in: videos)
-            }
-            playRowBtn.isBordered = false
-            playRowBtn.image = NSImage(systemSymbolName: "play.circle.fill", accessibilityDescription: "Reproducir")
-            playRowBtn.contentTintColor = p.accent
-            playRowBtn.toolTip = "Reproducir"
-            row.addSubview(playRowBtn)
+            for index in needed where mountedItemViews[index] == nil {
+                let video = videos[index]
+                let row = index / cols
+                let col = index % cols
+                let x = pad + CGFloat(col) * (cardW + gap)
+                let y = pad + CGFloat(row) * (cardH + gap)
 
-            let favRowBtn = ActionButton(frame: NSRect(x: width - 38, y: 13, width: 24, height: 24)) { [weak self] in
-                self?.store.toggleFavorite(video)
+                let card = VideoCardView(
+                    video: video,
+                    palette: p,
+                    hoverScrubbingEnabled: store.settings.hoverScrubbingEnabled,
+                    immersiveGallery: immersive,
+                    selectionMode: store.selectionMode,
+                    isSelected: store.selectedVideoIds.contains(video.id)
+                )
+                card.frame = NSRect(x: x, y: y, width: cardW, height: cardH)
+                card.onLongPress = { [weak self] in self?.store.enterSelectionMode(selecting: video.id) }
+                card.onToggleSelect = { [weak self] in self?.store.toggleSelection(video.id) }
+                card.onOpen = { [weak self] in self?.openVideo(at: index, in: videos) }
+                card.onOpenNative = { [weak self] in self?.openVideoNative(video) }
+                card.onToggleFavorite = { [weak self] in self?.store.toggleFavorite(video) }
+                card.onEditTags = { [weak self] in self?.showVideoTagsDialog(video) }
+                card.onProbeVideo = { [weak self] in self?.store.probeVideo(video) }
+                card.onProbeFolder = { [weak self] in self?.store.probeCurrentFolder(includeAlreadyProbedIfAllDone: true) }
+                card.onRevealInFinder = { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: video.filePath)]) }
+                contentHost.addSubview(card)
+                mountedItemViews[index] = card
             }
-            favRowBtn.isBordered = false
-            favRowBtn.image = NSImage(systemSymbolName: video.isFavorite ? "heart.fill" : "heart", accessibilityDescription: "Favorito")
-            favRowBtn.contentTintColor = video.isFavorite ? NSColor(hex: 0xFF4D6D) : p.textSecondary
-            favRowBtn.toolTip = video.isFavorite ? "Quitar de favoritos" : "Favorito"
-            row.addSubview(favRowBtn)
 
-            let sep = NSView(frame: NSRect(x: 18, y: 49, width: width - 36, height: 1))
-            sep.wantsLayer = true
-            sep.layer?.backgroundColor = p.border.withAlphaComponent(0.65).cgColor
-            row.addSubview(sep)
-            contentHost.addSubview(row)
-            y += 50
+        case let .list(videos, width, p):
+            guard !videos.isEmpty else { return }
+            let firstRow = max(0, Int(floor((visMinY - 36) / 50.0)))
+            let lastRow = max(firstRow, Int(floor((visMaxY - 36) / 50.0)))
+            let startIdx = min(videos.count, firstRow)
+            let endIdx = min(videos.count, lastRow + 1)
+            let needed = startIdx..<endIdx
+
+            for (idx, view) in mountedItemViews where !needed.contains(idx) {
+                view.removeFromSuperview()
+                mountedItemViews.removeValue(forKey: idx)
+            }
+
+            for index in needed where mountedItemViews[index] == nil {
+                let row = makeDetailedListRow(index: index, video: videos[index], videos: videos, width: width, palette: p)
+                contentHost.addSubview(row)
+                mountedItemViews[index] = row
+            }
+        }
+    }
+
+    private func makeDetailedListRow(index: Int, video: VideoItem, videos: [VideoItem], width: CGFloat, palette p: ThemePalette) -> DetailedListRowView {
+        let y = 36 + CGFloat(index) * 50
+        let isRowSelected = store.selectedVideoIds.contains(video.id)
+        let row = DetailedListRowView(
+            frame: NSRect(x: 0, y: y, width: width, height: 50),
+            hoverBg: p.surfaceMuted
+        )
+        if isRowSelected {
+            row.restingBg = p.accentSoft.withAlphaComponent(0.7)
+        }
+        row.onDoubleClick = { [weak self] in self?.openVideo(at: index, in: videos) }
+
+        let rowCheck = ActionButton(frame: NSRect(x: 18, y: 16, width: 20, height: 18)) { [weak self] in
+            self?.store.toggleSelection(video.id)
+        }
+        rowCheck.setButtonType(.switch)
+        rowCheck.title = ""
+        rowCheck.state = isRowSelected ? .on : .off
+        row.addSubview(rowCheck)
+
+        let thumb = NSImageView(frame: NSRect(x: 48, y: 8, width: 60, height: 34))
+        thumb.wantsLayer = true
+        thumb.layer?.cornerRadius = 5
+        thumb.layer?.masksToBounds = true
+        thumb.layer?.backgroundColor = p.sidebarBg.cgColor
+        thumb.imageScaling = .scaleProportionallyUpOrDown
+        if let tp = video.thumbnailPath, let img = VideoCardView.cachedImage(at: tp) {
+            thumb.image = img
+        } else {
+            thumb.image = NSImage(systemSymbolName: "film", accessibilityDescription: nil)
+            thumb.contentTintColor = p.textSecondary
+        }
+        row.addSubview(thumb)
+
+        let nameLbl = NSTextField(labelWithString: video.fileName)
+        nameLbl.frame = NSRect(x: 118, y: 8, width: max(120, width - 650), height: 17)
+        nameLbl.font = .systemFont(ofSize: 13, weight: .medium)
+        nameLbl.textColor = p.textPrimary
+        nameLbl.lineBreakMode = .byTruncatingTail
+        row.addSubview(nameLbl)
+
+        let badgeParts = [video.formatBadge, video.resolutionBadge, video.hasSubtitles ? "CC" : ""]
+            .filter { !$0.isEmpty }
+            .joined(separator: " • ")
+        let fmtLbl = NSTextField(labelWithString: badgeParts)
+        fmtLbl.frame = NSRect(x: 118, y: 27, width: 120, height: 14)
+        fmtLbl.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        fmtLbl.textColor = p.accent
+        row.addSubview(fmtLbl)
+
+        let cellValues: [(String, CGFloat, CGFloat, NSColor, NSFont.Weight)] = [
+            (video.formattedSize, width - 520, 85, p.textSecondary, .regular),
+            (video.codec ?? "—", width - 430, 80, p.textSecondary, .regular),
+            (AppFormatters.resolutionDimensions(width: video.width, height: video.height), width - 345, 95, p.textSecondary, .regular),
+            (AppFormatters.formatShortDate(video.modifiedAtMs), width - 245, 105, p.textSecondary, .regular),
+            (video.formattedDuration, width - 135, 65, p.textPrimary, .semibold)
+        ]
+        for (text, x, w, color, weight) in cellValues {
+            let lbl = NSTextField(labelWithString: text)
+            lbl.frame = NSRect(x: x, y: 17, width: w, height: 16)
+            lbl.font = .systemFont(ofSize: 12.5, weight: weight)
+            lbl.textColor = color
+            lbl.lineBreakMode = .byTruncatingTail
+            row.addSubview(lbl)
         }
 
-        contentHost.frame = NSRect(x: 0, y: 0, width: width, height: max(contentScroll.bounds.height, y + 84))
+        // Quick Play & Favorite buttons
+        let playRowBtn = ActionButton(frame: NSRect(x: width - 66, y: 13, width: 24, height: 24)) { [weak self] in
+            self?.openVideo(at: index, in: videos)
+        }
+        playRowBtn.isBordered = false
+        playRowBtn.image = NSImage(systemSymbolName: "play.circle.fill", accessibilityDescription: "Reproducir")
+        playRowBtn.contentTintColor = p.accent
+        playRowBtn.toolTip = "Reproducir"
+        row.addSubview(playRowBtn)
+
+        let favRowBtn = ActionButton(frame: NSRect(x: width - 38, y: 13, width: 24, height: 24)) { [weak self] in
+            self?.store.toggleFavorite(video)
+        }
+        favRowBtn.isBordered = false
+        favRowBtn.image = NSImage(systemSymbolName: video.isFavorite ? "heart.fill" : "heart", accessibilityDescription: "Favorito")
+        favRowBtn.contentTintColor = video.isFavorite ? NSColor(hex: 0xFF4D6D) : p.textSecondary
+        favRowBtn.toolTip = video.isFavorite ? "Quitar de favoritos" : "Favorito"
+        row.addSubview(favRowBtn)
+
+        let sep = NSView(frame: NSRect(x: 18, y: 49, width: width - 36, height: 1))
+        sep.wantsLayer = true
+        sep.layer?.backgroundColor = p.border.withAlphaComponent(0.65).cgColor
+        row.addSubview(sep)
+        return row
     }
 
     private func buildEmptyState(width: CGFloat, palette p: ThemePalette) {
@@ -1191,6 +1317,49 @@ final class MainWindowController: NSWindowController, NSSearchFieldDelegate, NSW
     @objc private func goBackTapped() { store.goBack() }
     @objc private func goForwardTapped() { store.goForward() }
     @objc private func checkConnectivityTapped() { store.refreshConnectivity(notify: true) }
+    @objc private func probeCurrentFolderTapped() { store.probeCurrentFolder() }
+
+    private func showProbeDecisionAlert(locationName: String, locationId: Int64, estimate: ProbeEstimate) {
+        let alert = NSAlert()
+        alert.alertStyle = estimate.hasEnoughSpace ? .informational : .warning
+        alert.messageText = "Biblioteca lista (\(estimate.videoCount) videos sin miniaturas)"
+
+        let freeText = estimate.availableDiskBytes > 0
+            ? AppFormatters.formatBytes(estimate.availableDiskBytes)
+            : "Desconocido"
+        let spaceWarning = estimate.hasEnoughSpace
+            ? ""
+            : "\n⚠︎ El espacio estimado supera el 85% del disco disponible. Se recomienda generar solo por carpeta."
+
+        alert.informativeText = """
+        Ya puedes navegar, buscar y reproducir tus videos en "\(locationName)".
+
+        Pre-cálculo para generar miniaturas y metadatos de los \(estimate.videoCount) videos:
+        • Espacio estimado en caché: ~\(AppFormatters.formatBytes(estimate.estimatedBytes))
+        • Espacio libre en disco: \(freeText)
+        • Tiempo estimado: \(AppFormatters.formatEta(estimate.estimatedSeconds))\(spaceWarning)
+
+        ¿Cómo deseas continuar?
+        """
+
+        alert.addButton(withTitle: "Generar solo al entrar a cada carpeta")
+        alert.addButton(withTitle: "Posponer para otro momento")
+        if estimate.hasEnoughSpace {
+            alert.addButton(withTitle: "Generar todo ahora")
+        }
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] resp in
+            if estimate.hasEnoughSpace && resp == .alertThirdButtonReturn {
+                self?.store.probeLocationPendingVideos(locationId: locationId, locationName: locationName)
+            }
+        }
+
+        if let win = window {
+            alert.beginSheetModal(for: win, completionHandler: handleResponse)
+        } else {
+            handleResponse(alert.runModal())
+        }
+    }
     @objc private func clearFiltersTapped() { store.clearFilters() }
     @objc private func scanFirstFolderTapped() { store.pickAndScanFolder(window: window) }
 

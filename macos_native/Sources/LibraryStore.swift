@@ -6,9 +6,12 @@ final class LibraryStore {
     let mediaProbe = MediaProbeService()
 
     var onChange: (() -> Void)?
+    var onScanProgress: (() -> Void)?
+    var onProbeDecisionRequired: ((_ locationName: String, _ locationId: Int64, _ estimate: ProbeEstimate) -> Void)?
 
     private(set) var locations: [ScannedLocation] = []
     private(set) var allVideos: [VideoItem] = []
+    private var videoIndexById: [Int64: Int] = [:]
     private(set) var tags: [VideoTag] = []
     private(set) var folderTrees: [Int64: [FolderNode]] = [:]
     private(set) var settings: AppSettings = AppSettings()
@@ -70,6 +73,14 @@ final class LibraryStore {
         }
     }
 
+    func notifyScanProgress() {
+        if Thread.isMainThread {
+            onScanProgress?()
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.onScanProgress?() }
+        }
+    }
+
     private func reloadFromDB() {
         let prevConn = Dictionary(uniqueKeysWithValues: locations.map { ($0.id, $0.isConnected) })
         locations = db.getLocations().map { loc in
@@ -78,6 +89,7 @@ final class LibraryStore {
             return copy
         }
         allVideos = db.getAllVideos()
+        videoIndexById = Dictionary(uniqueKeysWithValues: allVideos.enumerated().map { ($1.id, $0) })
         tags = db.getTags()
         rebuildTrees()
     }
@@ -188,7 +200,7 @@ final class LibraryStore {
         if !q.isEmpty {
             let tokens = q.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             list = list.filter { v in
-                let hay = "\(v.fileName) \(v.formatBadge) \(v.fileExtension) \(v.resolutionBadge) \(v.codec ?? "") \(v.formattedDuration)".lowercased()
+                let hay = "\(v.fileName) \(v.formatBadge) \(v.fileExtension) \(v.resolutionBadge) \(v.codec ?? "") \(v.formattedDuration) \(v.hasSubtitles ? "subtitulos cc sub" : "")".lowercased()
                 return tokens.allSatisfy { hay.contains($0) }
             }
         }
@@ -419,15 +431,19 @@ final class LibraryStore {
         scanQueue.async { [weak self] in
             guard let self = self else { return }
             let loc = self.db.upsertLocation(name: displayName, rootPath: normPath)
+            var lastDiscoveryNotify = CFAbsoluteTimeGetCurrent()
             let discovered = VideoScanner.scanDirectory(
                 locationId: loc.id,
                 rootPath: normPath,
                 isCancelled: { self.cancelScanFlag },
                 onProgress: { count, fileName in
+                    let now = CFAbsoluteTimeGetCurrent()
+                    guard count == 1 || fileName.isEmpty || (now - lastDiscoveryNotify) >= 0.2 else { return }
+                    lastDiscoveryNotify = now
                     DispatchQueue.main.async {
                         self.scanProgress.discoveredVideos = count
                         self.scanProgress.currentFileName = fileName
-                        self.notify()
+                        self.notifyScanProgress()
                     }
                 }
             )
@@ -456,56 +472,19 @@ final class LibraryStore {
 
             let toProbe = synced.filter { $0.needsProbe }
             if !toProbe.isEmpty && !self.cancelScanFlag {
-                DispatchQueue.main.async {
-                    self.scanProgress = ScanProgress(
-                        isScanning: true,
-                        locationName: displayName,
-                        phaseLabel: "Generando miniaturas y metadatos...",
-                        discoveredVideos: toProbe.count,
-                        processedVideos: 0
-                    )
-                    self.notify()
-                }
-
-                for (idx, video) in toProbe.enumerated() {
-                    if self.cancelScanFlag { break }
+                let estimate = self.mediaProbe.estimateProbe(count: toProbe.count, hoverEnabled: hoverEnabled)
+                if estimate.isHeavy {
+                    let newCacheSize = self.mediaProbe.getCacheSizeBytes()
                     DispatchQueue.main.async {
-                        self.scanProgress.processedVideos = idx
-                        self.scanProgress.currentFileName = video.fileName
+                        self.cacheSizeBytes = newCacheSize
+                        self.scanProgress = .idle
+                        self.cancelScanFlag = false
                         self.notify()
+                        self.onProbeDecisionRequired?(displayName, loc.id, estimate)
                     }
-
-                    let res = self.mediaProbe.probeVideo(video, generateHoverPreviews: hoverEnabled)
-                    if res.durationMs != nil || res.thumbnailPath != nil || res.width != nil {
-                        self.db.updateVideoMetadata(
-                            videoId: video.id,
-                            durationMs: res.durationMs,
-                            width: res.width,
-                            height: res.height,
-                            codec: res.codec,
-                            thumbnailPath: res.thumbnailPath,
-                            previewPaths: res.previewPaths
-                        )
-
-                        DispatchQueue.main.async {
-                            if let i = self.allVideos.firstIndex(where: { $0.id == video.id }) {
-                                if let d = res.durationMs { self.allVideos[i].durationMs = d }
-                                if let w = res.width { self.allVideos[i].width = w }
-                                if let h = res.height { self.allVideos[i].height = h }
-                                if let c = res.codec { self.allVideos[i].codec = c }
-                                if let t = res.thumbnailPath { self.allVideos[i].thumbnailPath = t }
-                                if !res.previewPaths.isEmpty { self.allVideos[i].previewPaths = res.previewPaths }
-                            }
-                            self.scanProgress.processedVideos = idx + 1
-                            self.notify()
-                        }
-                    } else {
-                        DispatchQueue.main.async {
-                            self.scanProgress.processedVideos = idx + 1
-                            self.notify()
-                        }
-                    }
+                    return
                 }
+                self.runProbeLoop(toProbe, label: displayName, hoverEnabled: hoverEnabled)
             }
 
             let newCacheSize = self.mediaProbe.getCacheSizeBytes()
@@ -514,6 +493,157 @@ final class LibraryStore {
                 self.scanProgress = .idle
                 self.cancelScanFlag = false
                 self.notify()
+            }
+        }
+    }
+
+    func probeLocationPendingVideos(locationId: Int64, locationName: String) {
+        guard !scanProgress.isScanning else { return }
+        let targets = allVideos.filter { $0.locationId == locationId && $0.needsProbe }
+        guard !targets.isEmpty else { return }
+        startBackgroundProbe(targets, label: locationName)
+    }
+
+    func unprobedVideosInVisibleView() -> [VideoItem] {
+        visibleVideos.filter { $0.needsProbe }
+    }
+
+    func probeVideo(_ video: VideoItem) {
+        guard !scanProgress.isScanning else { return }
+        startBackgroundProbe([video], label: video.fileName)
+    }
+
+    func probeCurrentFolder(includeAlreadyProbedIfAllDone: Bool = false) {
+        guard !scanProgress.isScanning else { return }
+        let unprobed = unprobedVideosInVisibleView()
+        let targets = unprobed.isEmpty && includeAlreadyProbedIfAllDone ? visibleVideos : unprobed
+        guard !targets.isEmpty else { return }
+        let label = selectedFolderPath.map { ($0 as NSString).lastPathComponent } ?? selectedLocation?.name ?? "Carpeta actual"
+        startBackgroundProbe(targets, label: label)
+    }
+
+    func probeFolderRecursively(locationId: Int64, folderPath: String, label: String, includeAlreadyProbedIfAllDone: Bool = true) {
+        guard !scanProgress.isScanning else { return }
+        let normFolder = (folderPath as NSString).standardizingPath
+        let prefix = normFolder.hasSuffix("/") ? normFolder : normFolder + "/"
+        let matching = allVideos.filter { v in
+            guard v.locationId == locationId else { return false }
+            let vf = (v.folderPath as NSString).standardizingPath
+            return vf == normFolder || vf.hasPrefix(prefix)
+        }
+        let unprobed = matching.filter { $0.needsProbe }
+        let targets = unprobed.isEmpty && includeAlreadyProbedIfAllDone ? matching : unprobed
+        guard !targets.isEmpty else { return }
+        startBackgroundProbe(targets, label: label)
+    }
+
+    private func startBackgroundProbe(_ targets: [VideoItem], label: String) {
+        cancelScanFlag = false
+        let hoverEnabled = settings.hoverScrubbingEnabled
+        scanProgress = ScanProgress(
+            isScanning: true,
+            locationName: label,
+            phaseLabel: "Generando miniaturas y metadatos...",
+            discoveredVideos: targets.count,
+            processedVideos: 0
+        )
+        notifyScanProgress()
+        notify()
+
+        scanQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.runProbeLoop(targets, label: label, hoverEnabled: hoverEnabled)
+            let newCacheSize = self.mediaProbe.getCacheSizeBytes()
+            DispatchQueue.main.async {
+                self.cacheSizeBytes = newCacheSize
+                self.scanProgress = .idle
+                self.cancelScanFlag = false
+                self.notify()
+            }
+        }
+    }
+
+    private func runProbeLoop(_ toProbe: [VideoItem], label: String, hoverEnabled: Bool) {
+        DispatchQueue.main.async {
+            self.scanProgress = ScanProgress(
+                isScanning: true,
+                locationName: label,
+                phaseLabel: "Generando miniaturas y metadatos...",
+                discoveredVideos: toProbe.count,
+                processedVideos: 0
+            )
+            self.notifyScanProgress()
+        }
+
+        var lastProgressNotify = CFAbsoluteTimeGetCurrent()
+        var lastGridNotify = CFAbsoluteTimeGetCurrent()
+        var pendingGridUpdates = false
+
+        for (idx, video) in toProbe.enumerated() {
+            if self.cancelScanFlag { break }
+
+            autoreleasepool {
+                let now = CFAbsoluteTimeGetCurrent()
+                if idx == 0 || (now - lastProgressNotify) >= 0.2 {
+                    lastProgressNotify = now
+                    DispatchQueue.main.async {
+                        self.scanProgress.processedVideos = idx
+                        self.scanProgress.currentFileName = video.fileName
+                        self.notifyScanProgress()
+                    }
+                }
+
+                let res = self.mediaProbe.probeVideo(video, generateHoverPreviews: hoverEnabled)
+                let detectedSubs = SubtitleService.findSubtitles(forVideoPath: video.filePath)
+                let subsChanged = detectedSubs != video.subtitlePaths
+                let hasMetadata = res.durationMs != nil || res.thumbnailPath != nil || res.width != nil || subsChanged
+                if hasMetadata {
+                    self.db.updateVideoMetadata(
+                        videoId: video.id,
+                        durationMs: res.durationMs,
+                        width: res.width,
+                        height: res.height,
+                        codec: res.codec,
+                        thumbnailPath: res.thumbnailPath,
+                        previewPaths: res.previewPaths,
+                        subtitlePaths: detectedSubs
+                    )
+                }
+
+                let isLast = (idx == toProbe.count - 1)
+                let afterNow = CFAbsoluteTimeGetCurrent()
+                if hasMetadata { pendingGridUpdates = true }
+                let shouldNotifyGrid = pendingGridUpdates && (isLast || (afterNow - lastGridNotify) >= 0.6)
+                if shouldNotifyGrid {
+                    lastGridNotify = afterNow
+                    pendingGridUpdates = false
+                }
+                let shouldNotifyProg = isLast || (afterNow - lastProgressNotify) >= 0.2
+                if shouldNotifyProg {
+                    lastProgressNotify = afterNow
+                }
+
+                if hasMetadata || shouldNotifyProg || shouldNotifyGrid {
+                    DispatchQueue.main.async {
+                        if hasMetadata, let i = self.videoIndexById[video.id], i < self.allVideos.count, self.allVideos[i].id == video.id {
+                            if let d = res.durationMs { self.allVideos[i].durationMs = d }
+                            if let w = res.width { self.allVideos[i].width = w }
+                            if let h = res.height { self.allVideos[i].height = h }
+                            if let c = res.codec { self.allVideos[i].codec = c }
+                            if let t = res.thumbnailPath { self.allVideos[i].thumbnailPath = t }
+                            if !res.previewPaths.isEmpty { self.allVideos[i].previewPaths = res.previewPaths }
+                            self.allVideos[i].subtitlePaths = detectedSubs
+                        }
+                        if shouldNotifyProg {
+                            self.scanProgress.processedVideos = idx + 1
+                            self.scanProgress.currentFileName = video.fileName
+                            self.notifyScanProgress()
+                        }
+                        if shouldNotifyGrid {
+                            self.notify()
+                        }
+                    }
+                }
             }
         }
     }

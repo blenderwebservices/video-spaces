@@ -108,6 +108,9 @@ enum VideoScanner {
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
+            var videosInDir: [(stemLower: String, item: VideoItem)] = []
+            var subtitlesInDir: [(stemLower: String, fullPath: String)] = []
+
             for url in entries {
                 if isCancelled() { break }
                 let name = url.lastPathComponent
@@ -120,15 +123,21 @@ enum VideoScanner {
                     }
                 } else if vals.isRegularFile == true {
                     let ext = url.pathExtension.lowercased()
+                    let fullPath = (url.path as NSString).standardizingPath
+                    if AppConstants.subtitleExtensions.contains(ext) {
+                        let stemLower = url.deletingPathExtension().lastPathComponent.lowercased()
+                        subtitlesInDir.append((stemLower, fullPath))
+                        continue
+                    }
                     guard AppConstants.videoExtensions.contains(ext) else { continue }
                     let size = Int64(vals.fileSize ?? 0)
                     guard size > 0 else { continue }
 
-                    let fullPath = (url.path as NSString).standardizingPath
                     let folderPath = (fullPath as NSString).deletingLastPathComponent
                     let modMs = vals.contentModificationDate.map { Int64($0.timeIntervalSince1970 * 1000) }
+                    let stemLower = url.deletingPathExtension().lastPathComponent.lowercased()
 
-                    discovered.append(VideoItem(
+                    videosInDir.append((stemLower, VideoItem(
                         id: 0,
                         locationId: locationId,
                         filePath: fullPath,
@@ -148,11 +157,17 @@ enum VideoScanner {
                         lastPlayedAtMs: nil,
                         playCount: 0,
                         tagIds: []
-                    ))
+                    )))
+                }
+            }
 
-                    if discovered.count == 1 || discovered.count % 5 == 0 {
-                        onProgress(discovered.count, name)
-                    }
+            for (stemLower, var item) in videosInDir {
+                if !subtitlesInDir.isEmpty {
+                    item.subtitlePaths = SubtitleService.matchSubtitles(videoStemLower: stemLower, candidates: subtitlesInDir)
+                }
+                discovered.append(item)
+                if discovered.count == 1 || discovered.count % 5 == 0 {
+                    onProgress(discovered.count, item.fileName)
                 }
             }
         }
@@ -203,6 +218,34 @@ final class MediaProbeService {
                 try? fm.removeItem(at: item)
             }
         }
+    }
+
+    func availableDiskSpaceBytes() -> Int64 {
+        if let vals = try? cacheDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
+                return important
+            }
+            if let cap = vals.volumeAvailableCapacity, cap > 0 {
+                return Int64(cap)
+            }
+        }
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: cacheDir.path),
+           let free = attrs[.systemFreeSize] as? NSNumber {
+            return free.int64Value
+        }
+        return 0
+    }
+
+    func estimateProbe(count: Int, hoverEnabled: Bool) -> ProbeEstimate {
+        let perVideoBytes: Int64 = hoverEnabled ? 130_000 : 28_000
+        let perVideoSeconds: Double = hoverEnabled ? 0.35 : 0.14
+        return ProbeEstimate(
+            videoCount: count,
+            hoverEnabled: hoverEnabled,
+            estimatedBytes: Int64(count) * perVideoBytes,
+            estimatedSeconds: Double(count) * perVideoSeconds,
+            availableDiskBytes: availableDiskSpaceBytes()
+        )
     }
 
     private func detectFfmpeg() {
@@ -425,5 +468,230 @@ final class MediaProbeService {
             ]
             return String(bytes: bytes, encoding: .ascii)?.trimmingCharacters(in: .whitespaces).uppercased() ?? "VIDEO"
         }
+    }
+}
+
+// MARK: - Subtitles Discovery & Multi-Format Parser (.srt, .vtt, .ass, .ssa, .sub)
+
+struct SubtitleCue {
+    let startSec: Double
+    let endSec: Double
+    let text: String
+}
+
+enum SubtitleService {
+    static func matchSubtitles(videoStemLower: String, candidates: [(stemLower: String, fullPath: String)]) -> [String] {
+        candidates
+            .filter { cand in
+                cand.stemLower == videoStemLower
+                    || cand.stemLower.hasPrefix(videoStemLower + ".")
+                    || cand.stemLower.hasPrefix(videoStemLower + "_")
+                    || cand.stemLower.hasPrefix(videoStemLower + "-")
+            }
+            .map { $0.fullPath }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    static func findSubtitles(forVideoPath videoPath: String) -> [String] {
+        let videoURL = URL(fileURLWithPath: videoPath)
+        let dirURL = videoURL.deletingLastPathComponent()
+        let stemLower = videoURL.deletingPathExtension().lastPathComponent.lowercased()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+
+        var candidates: [(String, String)] = []
+        for url in entries {
+            let ext = url.pathExtension.lowercased()
+            guard AppConstants.subtitleExtensions.contains(ext) else { continue }
+            let subStem = url.deletingPathExtension().lastPathComponent.lowercased()
+            candidates.append((subStem, (url.path as NSString).standardizingPath))
+        }
+        return matchSubtitles(videoStemLower: stemLower, candidates: candidates)
+    }
+
+    static func parse(filePath: String) -> [SubtitleCue] {
+        guard let raw = readTextWithFallback(at: filePath) else { return [] }
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let ext = (filePath as NSString).pathExtension.lowercased()
+
+        switch ext {
+        case "srt":
+            return parseSRTOrVTT(normalized, isVTT: false)
+        case "vtt":
+            return parseSRTOrVTT(normalized, isVTT: true)
+        case "ass", "ssa":
+            return parseASS(normalized)
+        case "sub":
+            return parseSUB(normalized)
+        default:
+            return parseSRTOrVTT(normalized, isVTT: false)
+        }
+    }
+
+    static func activeCueText(in cues: [SubtitleCue], at seconds: Double) -> String? {
+        guard !cues.isEmpty, seconds.isFinite else { return nil }
+        var lo = 0
+        var hi = cues.count - 1
+        var candidateIdx: Int?
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if cues[mid].startSec <= seconds {
+                candidateIdx = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        guard let idx = candidateIdx else { return nil }
+        // Check a small window backwards in case overlapping cues exist
+        var activeLines: [String] = []
+        var j = idx
+        while j >= 0 && idx - j < 5 {
+            if cues[j].startSec <= seconds && seconds <= cues[j].endSec {
+                activeLines.insert(cues[j].text, at: 0)
+            }
+            j -= 1
+        }
+        return activeLines.isEmpty ? nil : activeLines.joined(separator: "\n")
+    }
+
+    private static func readTextWithFallback(at path: String) -> String? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        for enc: String.Encoding in [.utf8, .utf16, .windowsCP1252, .isoLatin1] {
+            if let s = String(data: data, encoding: enc) {
+                return s.trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}"))
+            }
+        }
+        return nil
+    }
+
+    private static func parseSRTOrVTT(_ text: String, isVTT: Bool) -> [SubtitleCue] {
+        var cues: [SubtitleCue] = []
+        let blocks = text.components(separatedBy: "\n\n")
+        for block in blocks {
+            let lines = block.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            guard !lines.isEmpty else { continue }
+            var idx = 0
+            if isVTT && (lines[0].hasPrefix("WEBVTT") || lines[0].hasPrefix("NOTE") || lines[0].hasPrefix("STYLE")) {
+                continue
+            }
+            if !lines[idx].contains("-->") {
+                idx += 1
+            }
+            guard idx < lines.count, lines[idx].contains("-->") else { continue }
+            let parts = lines[idx].components(separatedBy: "-->")
+            guard parts.count >= 2,
+                  let start = parseTimestamp(parts[0]),
+                  let end = parseTimestamp(parts[1].split(separator: " ").first.map(String.init) ?? parts[1]) else {
+                continue
+            }
+            let bodyLines = lines[(idx + 1)...].filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            let clean = stripMarkupTags(bodyLines.joined(separator: "\n")).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                cues.append(SubtitleCue(startSec: start, endSec: end, text: clean))
+            }
+        }
+        return cues.sorted { $0.startSec < $1.startSec }
+    }
+
+    private static func parseASS(_ text: String) -> [SubtitleCue] {
+        var cues: [SubtitleCue] = []
+        var startIdx = 1
+        var endIdx = 2
+        var textIdx = 9
+
+        for rawLine in text.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            if line.lowercased().hasPrefix("format:") {
+                let cols = line.dropFirst(7).split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                if let s = cols.firstIndex(of: "start") { startIdx = s }
+                if let e = cols.firstIndex(of: "end") { endIdx = e }
+                if let t = cols.firstIndex(of: "text") { textIdx = t }
+                continue
+            }
+            guard line.lowercased().hasPrefix("dialogue:") else { continue }
+            let payload = String(line.dropFirst(9))
+            let fields = splitCommaLimit(payload, maxFields: textIdx + 1)
+            guard fields.count > textIdx,
+                  let start = parseTimestamp(fields[startIdx]),
+                  let end = parseTimestamp(fields[endIdx]) else { continue }
+            let rawText = fields[textIdx]
+                .replacingOccurrences(of: "\\N", with: "\n")
+                .replacingOccurrences(of: "\\n", with: "\n")
+                .replacingOccurrences(of: "\\h", with: " ")
+            let clean = stripASSTags(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                cues.append(SubtitleCue(startSec: start, endSec: end, text: clean))
+            }
+        }
+        return cues.sorted { $0.startSec < $1.startSec }
+    }
+
+    private static func parseSUB(_ text: String) -> [SubtitleCue] {
+        var cues: [SubtitleCue] = []
+        let fps = 23.976
+        for rawLine in text.split(separator: "\n") {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            // MicroDVD: {startFrame}{endFrame}Text
+            if line.hasPrefix("{"), let r1 = line.range(of: "}{") {
+                let sStr = String(line[line.index(after: line.startIndex)..<r1.lowerBound])
+                let rest = line[r1.upperBound...]
+                if let r2 = rest.firstIndex(of: "}") {
+                    let eStr = String(rest[..<r2])
+                    if let sf = Double(sStr), let ef = Double(eStr) {
+                        let body = String(rest[rest.index(after: r2)...])
+                            .replacingOccurrences(of: "|", with: "\n")
+                        let clean = stripASSTags(body).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty {
+                            cues.append(SubtitleCue(startSec: sf / fps, endSec: ef / fps, text: clean))
+                        }
+                    }
+                }
+            }
+        }
+        return cues.sorted { $0.startSec < $1.startSec }
+    }
+
+    private static func splitCommaLimit(_ str: String, maxFields: Int) -> [String] {
+        var result: [String] = []
+        var currentStart = str.startIndex
+        var idx = str.startIndex
+        while idx < str.endIndex && result.count < maxFields - 1 {
+            if str[idx] == "," {
+                result.append(String(str[currentStart..<idx]).trimmingCharacters(in: .whitespaces))
+                currentStart = str.index(after: idx)
+            }
+            idx = str.index(after: idx)
+        }
+        result.append(String(str[currentStart..<str.endIndex]).trimmingCharacters(in: .whitespaces))
+        return result
+    }
+
+    private static func parseTimestamp(_ raw: String) -> Double? {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        let parts = cleaned.split(separator: ":").map(String.init)
+        switch parts.count {
+        case 3:
+            guard let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2]) else { return nil }
+            return h * 3600 + m * 60 + s
+        case 2:
+            guard let m = Double(parts[0]), let s = Double(parts[1]) else { return nil }
+            return m * 60 + s
+        default:
+            return nil
+        }
+    }
+
+    private static func stripMarkupTags(_ str: String) -> String {
+        var out = str.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        out = stripASSTags(out)
+        return out
+    }
+
+    private static func stripASSTags(_ str: String) -> String {
+        str.replacingOccurrences(of: "\\{[^\\}]+\\}", with: "", options: .regularExpression)
     }
 }

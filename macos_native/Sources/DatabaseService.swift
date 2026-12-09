@@ -73,6 +73,7 @@ final class DatabaseService {
                   codec TEXT,
                   thumbnail_path TEXT,
                   preview_paths_json TEXT,
+                  subtitle_paths_json TEXT,
                   modified_at INTEGER,
                   indexed_at INTEGER,
                   is_favorite INTEGER NOT NULL DEFAULT 0,
@@ -86,6 +87,7 @@ final class DatabaseService {
             """)
 
             migrateVideosUniqueConstraintIfNeeded()
+            migrateAddSubtitleColumnIfNeeded()
 
             exec("""
                 CREATE TABLE IF NOT EXISTS tags (
@@ -209,6 +211,23 @@ final class DatabaseService {
               ON v.file_path LIKE (CASE WHEN substr(l.root_path, -1) = '/' THEN l.root_path ELSE l.root_path || '/' END) || '%'
             WHERE NOT EXISTS (SELECT 1 FROM videos ev WHERE ev.location_id = l.id);
         """)
+    }
+
+    private func migrateAddSubtitleColumnIfNeeded() {
+        var stmt: OpaquePointer?
+        var hasCol = false
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(videos);", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if colString(stmt, 1) == "subtitle_paths_json" {
+                    hasCol = true
+                    break
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+        if !hasCol {
+            exec("ALTER TABLE videos ADD COLUMN subtitle_paths_json TEXT;")
+        }
     }
 
     // MARK: - Helpers
@@ -381,7 +400,7 @@ final class DatabaseService {
                 SELECT id, location_id, file_path, folder_path, file_name, extension,
                        size_bytes, duration_ms, width, height, codec, thumbnail_path,
                        preview_paths_json, modified_at, indexed_at, is_favorite,
-                       last_played_at, play_count
+                       last_played_at, play_count, subtitle_paths_json
                 FROM videos
                 ORDER BY file_name COLLATE NOCASE ASC;
             """
@@ -408,7 +427,8 @@ final class DatabaseService {
                         isFavorite: sqlite3_column_int(stmt, 15) == 1,
                         lastPlayedAtMs: colInt64(stmt, 16),
                         playCount: Int(sqlite3_column_int(stmt, 17)),
-                        tagIds: tagMap[id] ?? []
+                        tagIds: tagMap[id] ?? [],
+                        subtitlePaths: decodePreviewPaths(colString(stmt, 18))
                     ))
                 }
             }
@@ -424,7 +444,7 @@ final class DatabaseService {
                 SELECT id, location_id, file_path, folder_path, file_name, extension,
                        size_bytes, duration_ms, width, height, codec, thumbnail_path,
                        preview_paths_json, modified_at, indexed_at, is_favorite,
-                       last_played_at, play_count
+                       last_played_at, play_count, subtitle_paths_json
                 FROM videos WHERE location_id = ?;
             """
             var sel: OpaquePointer?
@@ -451,7 +471,8 @@ final class DatabaseService {
                         isFavorite: sqlite3_column_int(sel, 15) == 1,
                         lastPlayedAtMs: colInt64(sel, 16),
                         playCount: Int(sqlite3_column_int(sel, 17)),
-                        tagIds: []
+                        tagIds: [],
+                        subtitlePaths: decodePreviewPaths(colString(sel, 18))
                     )
                 }
             }
@@ -473,6 +494,7 @@ final class DatabaseService {
                     merged.sizeBytes = item.sizeBytes
                     merged.modifiedAtMs = item.modifiedAtMs
                     merged.indexedAtMs = nowMs
+                    merged.subtitlePaths = item.subtitlePaths
                     if changed {
                         merged.durationMs = nil
                         merged.width = nil
@@ -485,7 +507,7 @@ final class DatabaseService {
                     let updSql = """
                         UPDATE videos SET folder_path=?, file_name=?, extension=?, size_bytes=?,
                                duration_ms=?, width=?, height=?, codec=?, thumbnail_path=?,
-                               preview_paths_json=?, modified_at=?, indexed_at=?
+                               preview_paths_json=?, modified_at=?, indexed_at=?, subtitle_paths_json=?
                         WHERE id=?;
                     """
                     var upd: OpaquePointer?
@@ -502,7 +524,8 @@ final class DatabaseService {
                         bindText(upd, 10, encodePreviewPaths(merged.previewPaths))
                         bindInt64(upd, 11, merged.modifiedAtMs)
                         sqlite3_bind_int64(upd, 12, nowMs)
-                        sqlite3_bind_int64(upd, 13, merged.id)
+                        bindText(upd, 13, encodePreviewPaths(merged.subtitlePaths))
+                        sqlite3_bind_int64(upd, 14, merged.id)
                         sqlite3_step(upd)
                     }
                     sqlite3_finalize(upd)
@@ -544,8 +567,8 @@ final class DatabaseService {
                     let insSql = """
                         INSERT INTO videos (location_id, file_path, folder_path, file_name, extension,
                                size_bytes, duration_ms, width, height, codec, thumbnail_path,
-                               preview_paths_json, modified_at, indexed_at, is_favorite, last_played_at, play_count)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                               preview_paths_json, modified_at, indexed_at, is_favorite, last_played_at, play_count, subtitle_paths_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """
                     var ins: OpaquePointer?
                     if sqlite3_prepare_v2(db, insSql, -1, &ins, nil) == SQLITE_OK {
@@ -566,6 +589,7 @@ final class DatabaseService {
                         sqlite3_bind_int(ins, 15, copiedFav ? 1 : 0)
                         bindInt64(ins, 16, copiedPlayed)
                         sqlite3_bind_int(ins, 17, Int32(copiedPlayCount))
+                        bindText(ins, 18, encodePreviewPaths(item.subtitlePaths))
                         sqlite3_step(ins)
                     }
                     sqlite3_finalize(ins)
@@ -607,7 +631,8 @@ final class DatabaseService {
         height: Int?,
         codec: String?,
         thumbnailPath: String?,
-        previewPaths: [String]
+        previewPaths: [String],
+        subtitlePaths: [String]
     ) {
         queue.sync {
             let sql = """
@@ -617,7 +642,8 @@ final class DatabaseService {
                     height = COALESCE(?, height),
                     codec = COALESCE(?, codec),
                     thumbnail_path = COALESCE(?, thumbnail_path),
-                    preview_paths_json = ?
+                    preview_paths_json = ?,
+                    subtitle_paths_json = ?
                 WHERE id = ?;
             """
             var stmt: OpaquePointer?
@@ -628,7 +654,8 @@ final class DatabaseService {
                 bindText(stmt, 4, codec)
                 bindText(stmt, 5, thumbnailPath)
                 bindText(stmt, 6, encodePreviewPaths(previewPaths))
-                sqlite3_bind_int64(stmt, 7, videoId)
+                bindText(stmt, 7, encodePreviewPaths(subtitlePaths))
+                sqlite3_bind_int64(stmt, 8, videoId)
                 sqlite3_step(stmt)
             }
             sqlite3_finalize(stmt)
@@ -764,7 +791,7 @@ final class DatabaseService {
                 playerPreference: PlayerPreference(rawValue: map["player_preference"] ?? "") ?? .integrated,
                 defaultPerspective: ViewPerspective(rawValue: map["default_perspective"] ?? "") ?? .grid,
                 hoverScrubbingEnabled: map["hover_scrubbing"] != "false",
-                includeSubfoldersInView: map["include_subfolders"] != "false",
+                includeSubfoldersInView: map["include_subfolders_v2"] == "true",
                 closePlayerOnQueueEnd: map["close_player_on_queue_end"] != "false"
             )
         }
@@ -777,7 +804,7 @@ final class DatabaseService {
                 ("player_preference", s.playerPreference.rawValue),
                 ("default_perspective", s.defaultPerspective.rawValue),
                 ("hover_scrubbing", s.hoverScrubbingEnabled ? "true" : "false"),
-                ("include_subfolders", s.includeSubfoldersInView ? "true" : "false"),
+                ("include_subfolders_v2", s.includeSubfoldersInView ? "true" : "false"),
                 ("close_player_on_queue_end", s.closePlayerOnQueueEnd ? "true" : "false")
             ]
             exec("BEGIN TRANSACTION;")

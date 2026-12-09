@@ -12,6 +12,9 @@ enum AppConstants {
     static let videoExtensions: Set<String> = [
         "mp4", "mkv", "mov", "avi", "webm", "flv", "m4v"
     ]
+    static let subtitleExtensions: Set<String> = [
+        "srt", "vtt", "ass", "ssa", "sub"
+    ]
     static let ignoredDirs: Set<String> = [
         ".git", ".svn", ".hg", ".Trash", ".Trashes",
         ".Spotlight-V100", ".fseventsd", ".TemporaryItems",
@@ -176,6 +179,9 @@ struct VideoItem: Equatable {
     var lastPlayedAtMs: Int64?
     var playCount: Int
     var tagIds: [Int64]
+    var subtitlePaths: [String] = []
+
+    var hasSubtitles: Bool { !subtitlePaths.isEmpty }
 
     var formatBadge: String {
         fileExtension.replacingOccurrences(of: ".", with: "").uppercased()
@@ -220,7 +226,7 @@ struct AppSettings: Equatable {
     var playerPreference: PlayerPreference = .integrated
     var defaultPerspective: ViewPerspective = .grid
     var hoverScrubbingEnabled: Bool = true
-    var includeSubfoldersInView: Bool = true
+    var includeSubfoldersInView: Bool = false
     var closePlayerOnQueueEnd: Bool = true
 }
 
@@ -238,6 +244,22 @@ struct ScanProgress: Equatable {
     var fraction: Double? {
         guard isScanning, discoveredVideos > 0 else { return nil }
         return min(1.0, max(0.0, Double(processedVideos) / Double(discoveredVideos)))
+    }
+}
+
+struct ProbeEstimate: Equatable {
+    let videoCount: Int
+    let hoverEnabled: Bool
+    let estimatedBytes: Int64
+    let estimatedSeconds: Double
+    let availableDiskBytes: Int64
+
+    var hasEnoughSpace: Bool {
+        availableDiskBytes <= 0 || estimatedBytes < Int64(Double(availableDiskBytes) * 0.85)
+    }
+
+    var isHeavy: Bool {
+        videoCount > 300 || estimatedSeconds > 60 || !hasEnoughSpace
     }
 }
 
@@ -314,5 +336,19 @@ enum AppFormatters {
     static func formatShortDate(_ ms: Int64?) -> String {
         guard let ms = ms else { return "—" }
         return shortDateFormatter.string(from: Date(timeIntervalSince1970: Double(ms) / 1000.0))
+    }
+
+    static func formatEta(_ seconds: Double) -> String {
+        let total = max(1, Int(seconds.rounded()))
+        if total < 60 {
+            return "~\(total) seg"
+        }
+        let mins = total / 60
+        if mins < 60 {
+            return "~\(mins) min"
+        }
+        let hrs = mins / 60
+        let remMins = mins % 60
+        return remMins > 0 ? "~\(hrs) h \(remMins) min" : "~\(hrs) h"
     }
 }

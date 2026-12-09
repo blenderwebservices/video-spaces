@@ -101,6 +101,11 @@ final class SidebarView: NSView {
         rebuildDock(palette: p)
     }
 
+    /// Lightweight update for scan progress without rebuilding the folder tree or header.
+    func refreshStatusOnly() {
+        rebuildStatusCard(palette: store.palette)
+    }
+
     // MARK: - Header
 
     private func rebuildHeader(palette p: ThemePalette) {
@@ -478,6 +483,16 @@ final class SidebarView: NSView {
         playFolder.isEnabled = loc.isConnected && loc.videoCount > 0
         menu.addItem(playFolder)
 
+        let probeLoc = NSMenuItem(
+            title: "Calcular miniaturas y metadatos (incl. subcarpetas)",
+            action: #selector(menuProbeLocation(_:)),
+            keyEquivalent: ""
+        )
+        probeLoc.target = self
+        probeLoc.representedObject = loc
+        probeLoc.isEnabled = loc.isConnected && loc.videoCount > 0 && !store.scanProgress.isScanning
+        menu.addItem(probeLoc)
+
         menu.addItem(.separator())
 
         let rescan = NSMenuItem(title: "Re-escanear", action: #selector(menuRescan(_:)), keyEquivalent: "")
@@ -516,6 +531,18 @@ final class SidebarView: NSView {
         playItem.target = self
         playItem.representedObject = node
         menu.addItem(playItem)
+
+        let probeItem = NSMenuItem(
+            title: "Calcular miniaturas y metadatos (incl. subcarpetas)",
+            action: #selector(menuProbeFolderNode(_:)),
+            keyEquivalent: ""
+        )
+        probeItem.target = self
+        probeItem.representedObject = node
+        probeItem.isEnabled = !store.scanProgress.isScanning
+        menu.addItem(probeItem)
+
+        menu.addItem(.separator())
 
         let revealItem = NSMenuItem(
             title: "Abrir en Finder",
@@ -761,6 +788,16 @@ final class SidebarView: NSView {
         guard let node = sender.representedObject as? FolderNode else { return }
         store.selectFolder(locationId: node.locationId, folderPath: node.path)
         onPlayFolder?(node.locationId, node.path, node.name)
+    }
+
+    @objc private func menuProbeLocation(_ sender: NSMenuItem) {
+        guard let loc = sender.representedObject as? ScannedLocation else { return }
+        store.probeFolderRecursively(locationId: loc.id, folderPath: loc.rootPath, label: loc.name)
+    }
+
+    @objc private func menuProbeFolderNode(_ sender: NSMenuItem) {
+        guard let node = sender.representedObject as? FolderNode else { return }
+        store.probeFolderRecursively(locationId: node.locationId, folderPath: node.path, label: node.name)
     }
 
     @objc private func menuRescan(_ sender: NSMenuItem) {
